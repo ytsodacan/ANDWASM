@@ -6,6 +6,9 @@ for Android (libc, threads, OpenGL ES → WebGL, assets, audio, touch, a stand-i
 
 - **ARM (armeabi-v7a)** — the common case. Takes `.apk`, `.xapk` and `.apkm` (split bundles). Tested on
   Buildbox (cocos2d-x + SpiderMonkey) games: they boot, render, play sound and take keyboard and touch input.
+- **ARM64 (arm64-v8a)** — for apps that ship only 64-bit libraries, or with `--abi arm64-v8a`. The translator
+  and runtime are checked against real AArch64 hardware and a runtime test suite (see *Checking arm64*); no
+  complete game has been run through it yet.
 - **x86** — the original pipeline, for APKs that ship `lib/x86`.
 
 ---
@@ -50,8 +53,13 @@ python3 recomp/arm/port_apk.py ~/Downloads/mygame.xapk --name mygame
 
 What happens:
 
-1. The package is unpacked; the base APK and the armeabi-v7a native library are found automatically.
-2. The library is lifted to C (`recomp/arm/build_arm.py`) and compiled to WebAssembly (`recomp/arm/Makefile`).
+1. The package is unpacked; the base APK and the native library are found automatically: armeabi-v7a when the
+   package has it, otherwise arm64-v8a (`--abi arm64-v8a` picks the 64-bit library when both are present).
+2. The library is lifted to C (`recomp/arm/build_arm.py`, or `recomp/arm64/build_a64.py` for arm64) and compiled
+   to WebAssembly (`recomp/arm/Makefile` / `recomp/arm64/Makefile`). On arm64, shared libraries the game
+   library needs that the package ships itself (its `DT_NEEDED` entries, typically `libc++_shared.so`) are
+   lifted into the same image (`build_a64.py --lib`), and calls and data references between them are bound
+   at build time, as Android's linker does at load time.
    This is the slow part: about 2–3 minutes to lift and ~20 minutes to compile a 20 MB library.
 3. Builds are cached by the library's content hash (`build/lib-<hash>`). **Another game that ships the same
    engine library reuses the cached build and is ready in about a minute** — only its data is linked.
@@ -154,6 +162,33 @@ SELFTEST=1 SELFTEST_CALLS=$PWD/calls.txt SELFTEST_OUT=$PWD/lifted.txt ANDWASM_RO
 python3 recomp/arm/difftest/compare.py calls.txt ref.txt lifted.txt
 ```
 
+**Checking arm64** (`recomp/arm64/`). Needs `pip3 install capstone pyelftools ziglang` (zig provides the
+AArch64 compiler and linker) and a host C compiler. Three checks, each one command:
+
+```bash
+python3 recomp/arm64/difftest/run.py --cflags=-O2
+```
+
+builds a test library for AArch64 (with Android's packed relocations), lifts it, and compares ~1600 calls
+against the original machine code — run on the CPU itself on Apple Silicon or arm64 Linux, in Unicorn elsewhere
+(`--ref unicorn`; Unicorn crashes on macOS 26). Try other `--cflags=-O0/-O3/-Os` and `--cpu=generic+lse` /
+`--cpu=cortex_a76` to cover LSE atomics and dot-product instructions.
+
+```bash
+python3 recomp/arm64/difftest/run_rt.py
+```
+
+runs self-checking tests through lifted code against the whole arm64 runtime: printf/scanf varargs (registers,
+stack and `va_list`), `long double`, files and `stat`, time, the heap, `qsort` callbacks, threads, fortify
+(`__*_chk`) functions, JNI, and two libraries in one image (`rtdep.c`: calls, callbacks, data imports,
+function pointer identity, relocated pointers and constructor order across libraries).
+
+```bash
+python3 recomp/arm64/wasm_check.py <lift dir>
+```
+
+compile-checks a lifted library and the runtime for wasm32 with tail calls, without Emscripten.
+
 ---
 
 ## 6. Supporting a new game or engine
@@ -168,7 +203,8 @@ Most work is in the stand-in Android layer, not the translator:
 - **Run host code around a native function**: `build_arm.py --wrap SYMBOL`, then write `hook_<addr>()` in the
   build's `hooks.c` (it can call `F_<addr>_orig()`).
 - **Missing libc / system functions** show up as `unimplemented import: name`; add them to
-  `recomp/arm/runtime/libc.c` or the generated wrappers (`recomp/arm/gen_imports.py`).
+  `recomp/arm/runtime/libc.c` or the generated wrappers (`recomp/arm/gen_imports.py`). For arm64 the same files
+  live under `recomp/arm64/`; `build_a64.py` takes the same `--stub` / `--wrap` options.
 
 ---
 
@@ -183,10 +219,22 @@ Most work is in the stand-in Android layer, not the translator:
   nothing new turns up), lifts in parallel and writes the dispatch, relocation and import tables.
 - `recomp/arm/runtime/` is the stand-in Android: AAPCS calls, bionic libc and pthreads on Emscripten threads,
   JNI, AAssetManager, WebGL fixes, browser audio, input and the boot sequence of a cocos2d-x activity.
+- `recomp/arm64/` is the same pipeline for AArch64. `elf_a64.py` also reads Android's packed (APS2) and RELR
+  relocations and finds functions from `.eh_frame`; `lift_a64.py` covers the A64 base ISA, FP, Advanced SIMD,
+  exclusive and LSE atomics, CRC32 and dot product. The guest keeps 64-bit registers but lives in wasm32
+  memory (addresses are truncated to 32 bits; pointers stored in memory stay 8 bytes, as LP64 code expects).
+  `runtime/` is the LP64 / AAPCS64 version of the stand-in Android (8-byte JNI table slots, 128-byte
+  `struct stat`, `va_list` as a struct, `long double` as binary128). Several libraries share one image:
+  `elf_a64.load_all` places each one 64 KB-aligned after the previous and moves its metadata (it is
+  position-independent, so PC-relative code needs no change; RELR addends become explicit).
 
 ## Limits
 
-- 32-bit ARM (armeabi-v7a) and x86 only; arm64-only apps aren't supported yet.
+- arm64-v8a is new: the translator and runtime pass their tests, but no full arm64 game has been ported yet.
+  On arm64, `long double` arithmetic runs at double precision, FPCR rounding modes are not modelled, and
+  FRECPE/FRSQRTE return exact results instead of the hardware estimates. C++ exceptions are untested on arm64
+  and not expected to work: libunwind would resume at a landing pad in the middle of a lifted function, which the lifted code
+  cannot enter.
 - Java/Kotlin code is not run; the Java side is a stand-in that answers the calls native code makes.
 - Engines that generate machine code at run time (JITs) must run without it; Buildbox's is switched off
   automatically.
@@ -197,5 +245,7 @@ Most work is in the stand-in Android layer, not the translator:
 
 - `tools/andwasm/` — the drag-and-drop app (Rust)
 - `recomp/arm/` — ARM lifter, runtime, web page, porter (`port_apk.py`) and tests (`difftest/`)
+- `recomp/arm64/` — AArch64 lifter, LP64 runtime, Makefile and tests (`difftest/`, `wasm_check.py`); the web
+  page and `port_apk.py` are shared with `recomp/arm/`
 - `tools/apk_to_web.py`, `recomp/*.py`, `recomp/runtime/` — the x86 pipeline
 - `web/` — generic loader for x86 builds
